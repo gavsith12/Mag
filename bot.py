@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """
-MovieManiaLK Telegram Bot  -  single file, Python standard library only.
-(Pillow is optional: with it the card image gets the real MovieManiaLK logo header.)
+CineVerse Hub Telegram Bot  -  single file, Python standard library only.
 
-    /s Movie Name         search (also /s@YourBot Movie Name in groups)
-    admin (private chat): /requests   /done <tmdb id>
+Works ONLY inside the allowed group (ALLOWED_CHAT_ID). Any other group -> the bot leaves; private chat -> polite notice.
 
-Reuses the EXISTING website backend (no database keys needed):
-    GET  {SITE}/api/movies?type=movie   -> catalog  [{id,title,year,type}]   (header X-Frontend-Access: true)
-    GET  {SITE}/api/movie/<id>          -> item.tmdbId (to confirm it is the same film)
-    POST {SITE}/api/requests            -> mirrors each new request into the website request list
-    Page URL                            -> {SITE}/movie/<id>-sinhala-subtitles
-    Logo                                -> {SITE}/icons/icon-512.png
+Flow in the group:
+    user types a title (or /s Title)  ->  bot asks  [Movie (green)] [Series (red)]
+    wrong category  -> popup alert "not found in Movies, press Series"
+    results list    -> titles that ARE on the site first (green, link button), titles NOT on the site below (red, Request button)
 
 Environment variables:
-    BOT_TOKEN, TMDB_API_KEY, ADMIN_ID            (required; ADMIN_ID may be a comma separated list)
-    SITE_URL=https://www.moviemanialk.com        DATA_DIR=./data  (Railway Volume: RAILWAY_VOLUME_MOUNT_PATH)
-    MIRROR_REQUESTS_TO_SITE=true  CATALOG_TTL_SECONDS=120  SEARCH_COOLDOWN_SECONDS=4  LOG_LEVEL=INFO
+    BOT_TOKEN, TMDB_API_KEY, ADMIN_ID, ALLOWED_CHAT_ID   (required)
+    GROUP_LINK  SITE_URL  SEARCH_ON_PLAIN_TEXT=true  SITE_SERIES_TYPE=tv  SITE_SERIES_PATH=series  SITE_SERIES_DETAIL_PATH=/api/movie
+    DATA_DIR  MIRROR_REQUESTS_TO_SITE=true  CATALOG_TTL_SECONDS=120  SEARCH_COOLDOWN_SECONDS=4  LOG_LEVEL=INFO
+Welcome on join, goodbye on leave (WELCOME_DELETE_SECONDS=180, LEAVE_DELETE_SECONDS=30, 0 = keep). /start, /help in private chat.
+Admin: /id (anywhere, shows chat id)   /requests  /done <id>  (private chat)
 """
 
 import html
@@ -39,11 +37,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-try:  # optional
-    from PIL import Image
-except Exception:  # pragma: no cover
-    Image = None
-
 # ============================================================================ config
 
 
@@ -60,10 +53,17 @@ MIRROR = _env("MIRROR_REQUESTS_TO_SITE", "true").lower() != "false"
 CATALOG_TTL = float(_env("CATALOG_TTL_SECONDS", "120") or 120)
 COOLDOWN = float(_env("SEARCH_COOLDOWN_SECONDS", "4") or 4)
 MAX_UPDATE_AGE = float(_env("MAX_UPDATE_AGE_SECONDS", "600") or 600)
-COMPOSE_IMAGES = _env("COMPOSE_IMAGES", "true").lower() != "false"
 TG_BASE = (_env("TELEGRAM_API_BASE") or "https://api.telegram.org").rstrip("/")
 TMDB_BASE = (_env("TMDB_API_BASE") or "https://api.themoviedb.org/3").rstrip("/")
 TMDB_IMG = (_env("TMDB_IMAGE_BASE") or "https://image.tmdb.org/t/p").rstrip("/")
+ALLOWED_CHATS = {int(x) for x in re.split(r"[,\s]+", _env("ALLOWED_CHAT_ID")) if re.fullmatch(r"-?\d+", x)}
+GROUP_LINK = _env("GROUP_LINK")
+PLAIN_TEXT = _env("SEARCH_ON_PLAIN_TEXT", "true").lower() != "false"
+SERIES_TYPE = _env("SITE_SERIES_TYPE", "tv")  # value of ?type= for series on /api/movies
+SERIES_PATH = _env("SITE_SERIES_PATH", "series")  # page path: {SITE}/<path>/<id>-sinhala-subtitles
+SERIES_DETAIL = _env("SITE_SERIES_DETAIL_PATH", "/api/movie")
+WELCOME_DELETE = float(_env("WELCOME_DELETE_SECONDS", "180") or 0)  # 0 = keep forever
+LEAVE_DELETE = float(_env("LEAVE_DELETE_SECONDS", "30") or 0)
 ON_RAILWAY = bool(_env("RAILWAY_ENVIRONMENT") or _env("RAILWAY_PROJECT_ID"))
 
 BRAND = "MOVIE MANIA LK"
@@ -237,45 +237,43 @@ def tmdb_get(path, **params):
     raise TmdbError(f"TMDB request failed: {last}")
 
 
-def tmdb_search(query, year=None):
+def tmdb_search(query, year=None, kind="movie"):
     query = (query or "").strip()
     if not query:
         return []
-    key = f"{query.lower()}|{year or ''}"
+    key = f"{kind}|{query.lower()}|{year or ''}"
     hit = _search_cache.get(key)
     if hit is not None:
         return hit
-    data = tmdb_get("/search/movie", query=query, year=year, include_adult="false", language="en-US", page=1)
-    return _search_cache.set(key, data.get("results") or [])
+    if kind == "tv":
+        data = tmdb_get("/search/tv", query=query, first_air_date_year=year, include_adult="false", language="en-US", page=1)
+        results = [{**r, "title": r.get("name"), "original_title": r.get("original_name"), "release_date": r.get("first_air_date")} for r in data.get("results") or []]
+    else:
+        data = tmdb_get("/search/movie", query=query, year=year, include_adult="false", language="en-US", page=1)
+        results = data.get("results") or []
+    return _search_cache.set(key, results)
 
 
-def tmdb_details(movie_id):
-    key = str(movie_id)
+def tmdb_details(item_id, kind="movie"):
+    key = f"{kind}:{item_id}"
     hit = _detail_cache.get(key)
     if hit is not None:
         return hit
     try:
-        d = tmdb_get(f"/movie/{urllib.parse.quote(str(movie_id))}", language="en-US", append_to_response="credits")
+        d = tmdb_get(f"/{'tv' if kind == 'tv' else 'movie'}/{urllib.parse.quote(str(item_id))}", language="en-US")
     except TmdbNotFound:
         return None
-    credits = d.get("credits") or {}
-    lang = next((l for l in d.get("spoken_languages") or [] if l.get("iso_639_1") == d.get("original_language")), None)
-    movie = {
+    date = d.get("first_air_date") if kind == "tv" else d.get("release_date")
+    item = {
         "id": d["id"],
-        "title": d.get("title") or d.get("original_title") or "Untitled",
-        "original_title": d.get("original_title") or "",
-        "year": str(d.get("release_date") or "")[:4],
-        "overview": (d.get("overview") or "").strip(),
-        "rating": float(d.get("vote_average") or 0),
-        "votes": int(d.get("vote_count") or 0),
-        "runtime": int(d.get("runtime") or 0),
-        "genres": [g["name"] for g in d.get("genres") or []],
-        "language": (lang or {}).get("english_name") or (d.get("original_language") or "").upper(),
+        "kind": kind,
+        "key": f"tv:{d['id']}" if kind == "tv" else str(d["id"]),
+        "title": (d.get("name") if kind == "tv" else d.get("title")) or d.get("original_title") or d.get("original_name") or "Untitled",
+        "original_title": (d.get("original_name") if kind == "tv" else d.get("original_title")) or "",
+        "year": str(date or "")[:4],
         "poster_path": d.get("poster_path"),
-        "director": ", ".join([c["name"] for c in credits.get("crew") or [] if c.get("job") == "Director"][:2]),
-        "cast": [c["name"] for c in (credits.get("cast") or [])[:4]],
     }
-    return _detail_cache.set(key, movie)
+    return _detail_cache.set(key, item)
 
 
 def tmdb_image_url(path, size="w500"):
@@ -411,7 +409,7 @@ def decide(ranked):
     return {"mode": "choose", "options": good[:6]}
 
 
-def run_search(query):
+def run_search(query, kind="movie"):
     title, year = parse_query(query)
     qn = normalize(title)
     pool = {}
@@ -434,16 +432,16 @@ def run_search(query):
         except Exception as e:
             log.debug("search step %s failed: %s", label, e)
 
-    add(tmdb_search(title, year))  # must succeed, otherwise the caller reports a temporary error
+    add(tmdb_search(title, year, kind))  # must succeed, otherwise the caller reports a temporary error
     if year and not strong():
-        safe("no-year", lambda: tmdb_search(title))
+        safe("no-year", lambda: tmdb_search(title, None, kind))
     if not strong():
         try:
-            suggestions = SITE_CLIENT.suggest(qn, year)
+            suggestions = SITE_CLIENT.suggest(qn, year, kind)
         except Exception:
             suggestions = []
         for s in suggestions[:2]:
-            safe("site-suggest", lambda s=s: tmdb_search(s, year))
+            safe("site-suggest", lambda s=s: tmdb_search(s, year, kind))
             if strong():
                 break
     if not strong():
@@ -451,12 +449,12 @@ def run_search(query):
         for n in range(len(words) - 1, 0, -1):
             if n < len(words) - 2:
                 break
-            safe("shorter", lambda n=n: tmdb_search(" ".join(words[:n])))
+            safe("shorter", lambda n=n: tmdb_search(" ".join(words[:n]), None, kind))
             if strong():
                 break
     if not pool and len(qn) >= 5 and " " not in qn:
         for cut in (1, 2):
-            safe("trim", lambda cut=cut: tmdb_search(qn[: len(qn) - cut]))
+            safe("trim", lambda cut=cut: tmdb_search(qn[: len(qn) - cut], None, kind))
             if pool:
                 break
     r = ranked()
@@ -474,13 +472,16 @@ _TV_TYPES = {"tv", "series", "tv-series", "tvseries", "tvshows", "tv_shows", "tv
 
 
 class SiteClient:
-    def __init__(self):
-        self._catalog = None  # (time, items)
-        self._lock = threading.Lock()
-        self._details = TtlCache(3600, 500)
+    """Catalog lookups for BOTH movies and series."""
 
-    def movie_url(self, movie_id):
-        return f"{SITE}/movie/{urllib.parse.quote(str(movie_id), safe='')}-sinhala-subtitles"
+    def __init__(self):
+        self._catalog = {}  # kind -> (time, items)
+        self._lock = threading.Lock()
+        self._details = TtlCache(3600, 800)
+
+    def item_url(self, item_id, kind="movie"):
+        base = "movie" if kind == "movie" else SERIES_PATH
+        return f"{SITE}/{base}/{urllib.parse.quote(str(item_id), safe='')}-sinhala-subtitles"
 
     def _request(self, path, *, method="GET", body=None, timeout=15):
         headers = {"X-Frontend-Access": "true", "Accept": "application/json", "User-Agent": "MovieManiaLK-TelegramBot/1.0"}
@@ -493,33 +494,39 @@ class SiteClient:
             raise RuntimeError(f"MovieManiaLK responded {status} for {method} {path.split('?')[0]}")
         return json.loads(raw)
 
-    def catalog(self):
+    def catalog(self, kind="movie"):
         with self._lock:
-            if self._catalog and time.time() - self._catalog[0] < CATALOG_TTL:
-                return self._catalog[1]
+            hit = self._catalog.get(kind)
+            if hit and time.time() - hit[0] < CATALOG_TTL:
+                return hit[1]
             try:
-                data = self._request("/api/movies?type=movie", timeout=25)
+                param = "movie" if kind == "movie" else SERIES_TYPE
+                data = self._request(f"/api/movies?type={urllib.parse.quote(param)}", timeout=25)
                 if not isinstance(data, dict) or not isinstance(data.get("movies"), list):
                     raise RuntimeError("unexpected /api/movies response")
                 items = []
                 for m in data["movies"]:
                     if not m or m.get("id") is None or not m.get("title"):
                         continue
-                    if str(m.get("type") or "").strip().lower() in _TV_TYPES:
+                    typ = str(m.get("type") or "").strip().lower()
+                    is_tv = typ in _TV_TYPES
+                    if kind == "movie" and is_tv:
+                        continue
+                    if kind == "tv" and typ and not is_tv:
                         continue
                     ym = re.search(r"(?:19|20)\d{2}", str(m.get("year") or ""))
                     items.append({"id": str(m["id"]), "title": str(m["title"]), "year": ym.group(0) if ym else "", "norm": normalize(m["title"])})
-                self._catalog = (time.time(), items)
+                self._catalog[kind] = (time.time(), items)
                 return items
             except Exception as e:
-                if self._catalog:
-                    log.warning("catalog refresh failed, using cached copy: %s", e)
-                    return self._catalog[1]
+                if hit:
+                    log.warning("catalog refresh failed (%s), using cached copy: %s", kind, e)
+                    return hit[1]
                 raise SiteDown(str(e))
 
-    def suggest(self, qnorm, year):
+    def suggest(self, qnorm, year, kind="movie"):
         out = []
-        for it in self.catalog():
+        for it in self.catalog(kind):
             s = similarity(qnorm, it["norm"])
             if year and it["year"] and it["year"] != str(year):
                 s -= 0.1
@@ -531,48 +538,56 @@ class SiteClient:
                 titles.append(t)
         return titles[:3]
 
-    def _detail(self, movie_id):
-        hit = self._details.get(movie_id)
+    def _detail(self, item_id, kind):
+        key = f"{kind}:{item_id}"
+        hit = self._details.get(key)
         if hit is not None:
             return hit or None
         try:
-            data = self._request(f"/api/movie/{urllib.parse.quote(movie_id, safe='')}")
+            path = "/api/movie" if kind == "movie" else SERIES_DETAIL
+            data = self._request(f"{path}/{urllib.parse.quote(item_id, safe='')}")
             item = data.get("item") or {}
-            self._details.set(movie_id, item)
+            self._details.set(key, item)
             return item
         except Exception as e:
-            log.debug("detail lookup failed for %s: %s", movie_id, e)
+            log.debug("detail lookup failed for %s: %s", key, e)
             return None
 
-    def find_movie(self, movie):
+    def find_item(self, item, kind="movie"):
         """
-        Is this TMDB movie REALLY on MovieManiaLK?
-          - exact title + same year (and if the site record stores a tmdbId it must match), or
-          - near-exact title + same year AND a matching stored tmdbId.
-        Anything weaker counts as missing. Raises SiteDown if the catalog cannot be read.
+        Is this TMDB title REALLY on the site?  item = {id,title,original_title,year}
+        Raises SiteDown when the catalog cannot be read.
         """
-        items = self.catalog()
-        titles = {t for t in (normalize(movie["title"]), normalize(movie["original_title"])) if t}
-        year = str(movie["year"] or "")
+        items = self.catalog(kind)
+        titles = {t for t in (normalize(item["title"]), normalize(item["original_title"])) if t}
+        year = str(item["year"] or "")
+
+        def year_ok(site_year):
+            if not year or not site_year:
+                return True
+            if site_year == year:
+                return True
+            return kind == "tv" and abs(int(site_year) - int(year)) <= 1
+
         candidates = []
         for it in items:
             exact = it["norm"] in titles
             fuzzy = not exact and any(similarity(t, it["norm"]) >= 0.88 for t in titles)
             if not exact and not fuzzy:
                 continue
-            if year and it["year"] and it["year"] != year:
+            if not year_ok(it["year"]):
                 continue
             candidates.append((it, exact, bool(year and it["year"] == year)))
         candidates.sort(key=lambda c: not (c[1] and c[2]))
-        for it, exact, year_ok in candidates[:3]:
-            detail = self._detail(it["id"]) or {}
+        for it, exact, same_year in candidates[:3]:
+            detail = self._detail(it["id"], kind) or {}
             site_tmdb = str(detail.get("tmdbId") if detail.get("tmdbId") is not None else "").strip()
             if site_tmdb:
-                if site_tmdb == str(movie["id"]):
-                    return {"status": "available", "url": self.movie_url(it["id"]), "via": "tmdbId"}
-                continue  # looks the same but is a different TMDB movie
-            if exact and year_ok:
-                return {"status": "available", "url": self.movie_url(it["id"]), "via": "title+year"}
+                if site_tmdb == str(item["id"]):
+                    return {"status": "available", "url": self.item_url(it["id"], kind)}
+                continue  # same-looking title but a different TMDB entry
+            if exact and (same_year or kind == "tv"):
+                return {"status": "available", "url": self.item_url(it["id"], kind)}
         return {"status": "missing"}
 
     def submit_request(self, movie, user):
@@ -583,7 +598,7 @@ class SiteClient:
                 body={
                     "movie": f"{movie['title']} ({movie['year']})" if movie["year"] else movie["title"],
                     "tmdbId": str(movie["id"]),
-                    "mediaType": "movie",
+                    "mediaType": movie.get("kind", "movie"),
                     "posterPath": movie["poster_path"] or "",
                     "user": f"{user.name or 'Telegram user'} (Telegram)"[:80],
                     "email": f"tg-{user.id}@telegram.invalid",
@@ -624,7 +639,7 @@ class Store:
 
     def add_request(self, movie, user, chat):
         """Returns (status, count): status is 'created', 'added' or 'duplicate'."""
-        tid, now = str(movie["id"]), datetime.now(timezone.utc).isoformat()
+        tid, now = str(movie.get("key", movie["id"])), datetime.now(timezone.utc).isoformat()
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -688,7 +703,7 @@ class Store:
             self.db.close()
 
 
-# ============================================================================ message formatting
+# ============================================================================ helpers
 
 esc = lambda s: html.escape(str(s if s is not None else ""), quote=False)
 
@@ -702,140 +717,19 @@ def truncate(text, limit):
     return (cut[:sp] if sp > limit * 0.6 else cut).rstrip(" .,;:!-") + "…"
 
 
-def _visible_len(h):
-    return len(re.sub(r"&(amp|lt|gt);", "x", re.sub(r"<[^>]+>", "", h)))
-
-
-def build_caption(m, status, limit=1024):
-    lines = [f"<b>{esc(m['title'])}</b>" + (f" <i>({esc(m['year'])})</i>" if m["year"] else "")]
-    if m["original_title"] and m["original_title"] != m["title"] and len(m["original_title"]) <= 60:
-        lines.append(f"<i>{esc(m['original_title'])}</i>")
-    lines.append("")
-    if m["votes"] > 0:
-        v = m["votes"]
-        votes = f"{v / 1e6:.1f}M" if v >= 1e6 else (f"{v / 1000:.0f}K" if v >= 10000 else f"{v / 1000:.1f}K") if v >= 1000 else str(v)
-        rows = [("Rating", f"{m['rating']:.1f}/10  ·  {votes} votes")]
-    else:
-        rows = [("Rating", "Not rated yet")]
-    if m["runtime"]:
-        h, mi = divmod(m["runtime"], 60)
-        rows.append(("Runtime", f"{h}h {mi:02d}m" if h else f"{mi}m"))
-    if m["genres"]:
-        rows.append(("Genre", ", ".join(m["genres"][:3])))
-    if m["language"]:
-        rows.append(("Language", m["language"]))
-    if m["director"]:
-        rows.append(("Director", m["director"]))
-    if m["cast"]:
-        rows.append(("Cast", ", ".join(m["cast"])))
-    lines += [f"<b>{k}</b>  {esc(v)}" for k, v in rows]
-
-    footer = [""]
-    if status == "available":
-        footer.append("<b>Available on MovieManiaLK</b>")
-    elif status == "missing":
-        footer += ["<b>Not available on MovieManiaLK yet.</b>", "Tap the button below to request this movie."]
-    else:
-        footer += ["<b>Availability could not be checked.</b>", "MovieManiaLK did not respond. Please try again in a moment."]
-
-    def compose(omax):
-        parts = list(lines)
-        if m["overview"] and omax > 0:
-            parts += ["", f"<blockquote>{esc(truncate(m['overview'], omax))}</blockquote>"]
-        return "\n".join(parts + footer)
-
-    omax = 420
-    text = compose(omax)
-    while _visible_len(text) > limit - 10 and omax > 0:
-        omax -= 40
-        text = compose(omax)
-    return text
-
-
-def card_keyboard(m, avail, user_id):
-    if avail["status"] == "available":
-        return [[{"text": "WATCH ON MOVIEMANIALK", "url": avail["url"]}]]
-    if avail["status"] == "missing":
-        return [[{"text": "REQUEST THIS MOVIE", "callback_data": f"req:{m['id']}"}]]
-    return [[{"text": "CHECK AGAIN", "callback_data": f"pick:{m['id']}:{user_id}"}]]
-
-
-def picker_text(query):
-    return f"<b>Select a movie</b>\nResults for “{esc(truncate(query, 60))}”"
-
-
-def picker_keyboard(options, user_id):
-    rows = [[{"text": truncate(f"{r['title']}" + (f" ({r['_year']})" if r["_year"] else ""), 56), "callback_data": f"pick:{r['id']}:{user_id}"}] for r in options]
-    rows.append([{"text": "Cancel", "callback_data": f"x:{user_id}"}])
-    return rows
-
-
-def help_text(username):
-    lines = [f"<b>{BRAND}</b>", "Search any movie and see instantly whether it is on MovieManiaLK.", "", "<b>Usage</b>", "/s Movie Name", "/s Dude 2025", ""]
-    if username:
-        lines.append(f"In groups you can also use /s@{esc(username)} Movie Name")
-    lines.append("Add the release year to be more precise.")
-    return "\n".join(lines)
-
-
-# ============================================================================ card image (optional Pillow)
-
-_logo_cache = {"loaded": False, "img": None}
-_logo_lock = threading.Lock()
-
-
-def _get_logo():
-    with _logo_lock:
-        if not _logo_cache["loaded"]:
-            _logo_cache["loaded"] = True
-            for path in ("/icons/icon-512.png", "/logo.png"):  # the site's own assets
-                try:
-                    status, raw = http(f"{SITE}{path}", timeout=10)
-                    if status == 200:
-                        _logo_cache["img"] = Image.open(io.BytesIO(raw)).convert("RGBA")
-                        break
-                except Exception as e:
-                    log.warning("logo download failed (%s): %s", path, e)
-        return _logo_cache["img"]
-
-
-def compose_card(poster_bytes):
-    """Black header with the real MovieManiaLK logo + crimson rule, then the official poster."""
-    if Image is None or not COMPOSE_IMAGES:
-        return None
-    logo = _get_logo()
-    if logo is None:
-        return None
-    W, HEADER, RULE = 500, 76, 3
-    if poster_bytes:
-        poster = Image.open(io.BytesIO(poster_bytes)).convert("RGB")
-        poster = poster.resize((W, max(1, round(poster.height * W / poster.width))), Image.LANCZOS)
-        body_h = poster.height
-    else:
-        poster, body_h = None, 320
-    canvas = Image.new("RGB", (W, HEADER + RULE + body_h), (10, 9, 8))
-    small = logo.resize((48, 48), Image.LANCZOS)
-    canvas.paste(small, ((W - 48) // 2, (HEADER - 48) // 2), small)
-    canvas.paste((232, 38, 42), (0, HEADER, W, HEADER + RULE))
-    if poster is not None:
-        canvas.paste(poster, (0, HEADER + RULE))
-    else:
-        canvas.paste((20, 18, 17), (0, HEADER + RULE, W, HEADER + RULE + body_h))
-        big = logo.resize((140, 140), Image.LANCZOS)
-        canvas.paste(big, ((W - 140) // 2, HEADER + RULE + (body_h - 140) // 2), big)
-    out = io.BytesIO()
-    canvas.save(out, "JPEG", quality=88)
-    return out.getvalue()
-
-
-# ============================================================================ bot logic
-
 ME = {}
 STORE = None
-_cooldowns = {"search": {}, "request": {}}
+_cooldowns = {"search": {}, "request": {}, "blocked": {}}
 _cooldown_lock = threading.Lock()
-_file_ids = {}
 _timers = set()
+SESSIONS = {}  # (chat_id, prompt_message_id) -> {"q": query, "uid": user id}
+_sess_lock = threading.Lock()
+POOL_AVAIL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="avail")
+_warned = set()
+
+KIND_ICON = {"movie": "🎬", "tv": "📺"}
+KIND_LABEL = {"movie": "🎬 Movie (චිත්‍රපට)", "tv": "📺 Series (කතාමාලා)"}
+KIND_PLURAL = {"movie": "Movies", "tv": "Series"}
 
 
 def cooldown_ok(kind, user_id, seconds):
@@ -895,7 +789,184 @@ def make_ctx(msg, user, reply_to):
     )
 
 
+def chat_allowed(chat_id):
+    return chat_id in ALLOWED_CHATS
+
+
+def sess_put(chat_id, msg_id, query, uid):
+    with _sess_lock:
+        if len(SESSIONS) >= 1000:
+            SESSIONS.pop(next(iter(SESSIONS)))
+        SESSIONS[(chat_id, msg_id)] = {"q": query, "uid": uid}
+
+
+def sess_get(msg):
+    with _sess_lock:
+        s = SESSIONS.get((msg["chat"]["id"], msg["message_id"]))
+    if s:
+        return s
+    # after a restart: fall back to the message the prompt replied to
+    orig = msg.get("reply_to_message") or {}
+    text = re.sub(r"^/\w+(?:@\w+)?\s*", "", str(orig.get("text") or "")).strip()
+    if text and orig.get("from"):
+        return {"q": text[:100], "uid": orig["from"]["id"]}
+    return None
+
+
+# ============================================================================ messages & keyboards
+
+
+def prompt_text(query, name):
+    return (
+        f"🔍 <b>ඔබ සොයන්නේ (Search Query):</b> {esc(truncate(query, 80))}\n"
+        f"👤 <b>සෙවුම (Requested by):</b> {esc(name)}\n\n"
+        "👇 ඔබ සොයන්නේ Movie එකක්ද Series එකක්ද?\n"
+        "<i>(Please select Movie or Series below)</i>"
+    )
+
+
+def category_keyboard(uid):
+    return [
+        [
+            {"text": KIND_LABEL["movie"], "callback_data": f"c:movie:{uid}", "style": "success"},  # green
+            {"text": KIND_LABEL["tv"], "callback_data": f"c:tv:{uid}", "style": "danger"},  # red
+        ],
+        [{"text": "❌ වසන්න (Close)", "callback_data": f"x:{uid}"}],
+    ]
+
+
+def results_text(query, kind, n_site, n_missing):
+    return (
+        f"🔍 <b>සෙවුම (Query):</b> {esc(truncate(query, 80))}\n"
+        f"📂 <b>වර්ගය (Category):</b> {KIND_LABEL[kind]}\n\n"
+        "👇 ඔබට අවශ්‍ය නිර්මාණය පහළින් තෝරන්න:\n"
+        "<i>(Select your title from the list below)</i>\n\n"
+        + (f"✅ Site එකේ ඇත (On site): {n_site}\n" if n_site else "")
+        + (f"➕ Site එකේ නැත – Request කරන්න (Not on site): {n_missing}" if n_missing else "")
+    ).strip()
+
+
+def results_keyboard(rows, kind, uid):
+    kb = []
+    for item, av in rows:
+        label = truncate(f"{item['title']}" + (f" ({item['year']})" if item["year"] else ""), 48)
+        if av["status"] == "available":
+            kb.append([{"text": f"✅ {KIND_ICON[kind]} {label}", "url": av["url"], "style": "success"}])
+        else:
+            kb.append([{"text": f"➕ {label} • Request", "callback_data": f"r:{kind}:{item['id']}:{uid}", "style": "danger"}])
+    kb.append(
+        [
+            {"text": "⬅️ ආපසු (Back)", "callback_data": f"b:{uid}"},
+            {"text": "❌ වසන්න (Close)", "callback_data": f"x:{uid}"},
+        ]
+    )
+    return kb
+
+
+def mention(u):
+    name = display_name(u)
+    return f'<a href="tg://user?id={u["id"]}">{esc(truncate(name, 40))}</a>'
+
+
+def welcome_body(who=""):
+    return (
+        "<b>🎬 Welcome to MovieManiaLK!</b>\n"
+        + (f"{who}\n" if who else "")
+        + "\nඅපගේ Community එකට සාදරයෙන් පිළිගන්නවා!\n\n"
+        "දැන් ඔයාට Movie සහ TV Series සොයාගැනීමට අපේ Finder Bot භාවිතා කරන්න පුළුවන්.\n\n"
+        "🔎 <b>Search Commands</b>\n"
+        "• <code>/s Avatar</code>\n"
+        "• <code>/s Stranger Things</code>\n\n"
+        "✨ <b>Available Features</b>\n"
+        "• Movie Finder\n• TV Series Finder\n• Sinhala Subtitle Information\n• Direct Website Access\n\n"
+        "Welcome aboard! 💖"
+    )
+
+
+def site_markup(with_group=False):
+    rows = [[{"text": "🎞 MOVIEMANIALK • Discover • Search • Explore", "url": SITE}]]
+    if with_group and GROUP_LINK:
+        rows.append([{"text": "👥 Join our Community", "url": GROUP_LINK}])
+    return {"inline_keyboard": rows}
+
+
+def help_text(is_admin=False):
+    t = (
+        "<b>📖 Commands</b>\n"
+        "/s <i>නම</i> – Movie / TV Series සොයන්න (Search)\n"
+        "   උදා: <code>/s Avatar</code>\n"
+        "/start – Bot ගැන හැඳින්වීම\n"
+        "/help – මෙම උදව් පණිවිඩය\n\n"
+        "💡 Group එකේ නම type කළත් හරි. ඉන්පසු <b>Movie</b> හෝ <b>Series</b> තෝරන්න.\n"
+        "✅ = Site එකේ ඇත  •  ➕ = Site එකේ නැත, Request කළ හැක\n\n"
+        "<i>Bot works only inside our community group.</i>"
+    )
+    if is_admin:
+        t += "\n\n<b>Admin</b>\n/id – chat id\n/requests – pending requests\n/done &lt;id&gt; – mark as added"
+    return t
+
+
+def delete_later(chat_id, message_id, seconds):
+    if seconds <= 0:
+        return
+    t = threading.Timer(seconds, lambda: tg_quiet("deleteMessage", {"chat_id": chat_id, "message_id": message_id}))
+    t.daemon = True
+    _timers.add(t)
+    t.start()
+
+
+def on_membership(msg):
+    """Join -> welcome message, leave -> goodbye. Only in the allowed group."""
+    chat = msg["chat"]
+    if not chat_allowed(chat["id"]) or time.time() - msg.get("date", 0) > MAX_UPDATE_AGE:
+        return
+    ctx = make_ctx(msg, None, None)
+    joined = [u for u in msg.get("new_chat_members") or [] if not u.get("is_bot")]
+    if joined:
+        who = ", ".join(mention(u) for u in joined[:5])
+        try:
+            sent = send_text(ctx, welcome_body(f"👋 {who}"), reply_markup=site_markup())
+            delete_later(chat["id"], sent["message_id"], WELCOME_DELETE)
+        except Exception as e:
+            log.warning("welcome failed: %s", e)
+    left = msg.get("left_chat_member")
+    if left and not left.get("is_bot"):
+        try:
+            sent = send_text(ctx, f"👋 <b>{esc(truncate(display_name(left), 40))}</b> group එකෙන් ඉවත් වුණා.\nනැවත හමුවෙමු! 💔")
+            delete_later(chat["id"], sent["message_id"], LEAVE_DELETE)
+        except Exception as e:
+            log.warning("leave message failed: %s", e)
+
+
+# ============================================================================ search
+
+
+def search_kind(query, kind):
+    r = run_search(query, kind)
+    return [x for x in r["ranked"] if x["_sim"] >= 0.35][:8]
+
+
+def annotate(results, kind):
+    def one(r):
+        item = {"id": r["id"], "title": r.get("title") or "", "original_title": r.get("original_title") or "", "year": r["_year"]}
+        try:
+            av = SITE_CLIENT.find_item(item, kind)
+        except SiteDown as e:
+            log.warning("availability unknown for %s: %s", item["id"], e)
+            av = {"status": "unknown"}
+        return item, av
+
+    rows = list(POOL_AVAIL.map(one, results))
+    rows.sort(key=lambda ia: 0 if ia[1]["status"] == "available" else 1)  # on-site first, stable otherwise
+    return rows
+
+
+# ============================================================================ bot logic
+
+
 def on_message(msg):
+    if msg.get("new_chat_members") or msg.get("left_chat_member"):
+        return on_membership(msg)
     frm = msg.get("from")
     text = msg.get("text")
     if not frm or frm.get("is_bot") or not isinstance(text, str):
@@ -903,102 +974,70 @@ def on_message(msg):
     if time.time() - msg.get("date", 0) > MAX_UPDATE_AGE:
         return  # stale backlog after a restart
     ctx = make_ctx(msg, user_of(frm), msg.get("message_id"))
+    is_admin = ctx.user.id in ADMIN_IDS
 
     m = re.match(r"^/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]*))?$", text)
+    name = target = args = ""
     if m:
         name, target, args = m.group(1).lower(), (m.group(2) or "").lower(), (m.group(3) or "").strip()
         if target and target != ME["username"].lower():
             return  # addressed to another bot
-        addressed = ctx.chat_type == "private" or bool(target)
-        if name in ("s", "search"):
-            return handle_search(ctx, args)
-        if name in ("start", "help"):
-            if addressed:
-                send_text(ctx, help_text(ME["username"]))
-            return
-        if name == "requests":
-            return admin_requests(ctx)
-        if name == "done":
-            return admin_done(ctx, args)
+
+    # ---- admin tools (work anywhere for admins) ----
+    if name == "id" and is_admin:
+        send_text(ctx, f"Chat ID: <code>{ctx.chat_id}</code>\nType: {esc(ctx.chat_type)}")
         return
-    if ctx.chat_type == "private" and text.strip():
-        handle_search(ctx, text.strip())  # plain text in private chat = search
+    if name == "requests":
+        return admin_requests(ctx)
+    if name == "done":
+        return admin_done(ctx, args)
+
+    # ---- /start and /help (private chat for everyone, group only when addressed) ----
+    if name in ("start", "help"):
+        if ctx.chat_type == "private":
+            if name == "start":
+                send_text(ctx, welcome_body(), reply_markup=site_markup(with_group=True))
+            else:
+                send_text(ctx, help_text(is_admin), reply_markup=site_markup(with_group=True))
+            return
+        if chat_allowed(ctx.chat_id) and target:
+            send_text(ctx, help_text(is_admin))
+        return
+
+    # ---- group lock ----
+    if not chat_allowed(ctx.chat_id):
+        if not ALLOWED_CHATS:
+            if ctx.chat_id not in _warned:
+                _warned.add(ctx.chat_id)
+                log.warning("ALLOWED_CHAT_ID is not set. Message seen in chat %s (%s). Set ALLOWED_CHAT_ID=%s", ctx.chat_id, ctx.chat_type, ctx.chat_id)
+            return
+        if ctx.chat_type != "private":
+            log.info("leaving unauthorised chat %s (%s)", ctx.chat_id, ctx.chat_title)
+            tg_quiet("leaveChat", {"chat_id": ctx.chat_id})
+        elif cooldown_ok("blocked", ctx.user.id, 30):
+            link = f'\n👉 <a href="{esc(GROUP_LINK)}">Join the group</a>' if GROUP_LINK else ""
+            send_text(ctx, "⚠️ මෙම Bot වැඩ කරන්නේ CineVerse Hub group එකේ පමණි.\n<i>(This bot only works inside our Telegram group.)</i>" + link)
+        return
+
+    # ---- allowed group ----
+    if name in ("s", "search"):
+        return handle_search(ctx, args)
+    if name:
+        return
+    if PLAIN_TEXT and 2 <= len(text.strip()) <= 100 and not re.search(r"https?://|t\.me/", text):
+        handle_search(ctx, text.strip())
 
 
 def handle_search(ctx, raw):
     query = raw[:100].strip()
     if not query:
-        notice(ctx, "Send the movie name after the command, for example:\n/s Dude 2025")
+        notice(ctx, "නම ටයිප් කරන්න. උදා: /s Dude 2025")
         return
     if not cooldown_ok("search", ctx.user.id, COOLDOWN):
-        if ctx.chat_type == "private":
-            notice(ctx, "Please wait a few seconds before searching again.")
         return
-    tg_quiet("sendChatAction", {"chat_id": ctx.chat_id, "action": "typing", **({"message_thread_id": ctx.thread_id} if ctx.thread_id else {})})
-    try:
-        result = run_search(query)
-    except Exception:
-        log.exception('search failed for "%s"', query)
-        notice(ctx, "Search is temporarily unavailable. Please try again in a moment.")
-        return
-    d = result["decision"]
-    log.info('search "%s" by %s in %s: %s', query, ctx.user.id, ctx.chat_type, d["mode"])
-    if d["mode"] == "none":
-        send_text(ctx, f"No movies found for “{esc(query)}”.\nCheck the spelling or add the release year, for example <code>/s Dune 2021</code>.")
-    elif d["mode"] == "single":
-        send_card(ctx, d["pick"]["id"])
-    else:
-        send_text(ctx, picker_text(query), reply_markup={"inline_keyboard": picker_keyboard(d["options"], ctx.user.id)})
-
-
-def send_card(ctx, tmdb_id):
-    try:
-        movie = tmdb_details(tmdb_id)
-    except Exception:
-        log.exception("TMDB details failed for %s", tmdb_id)
-        notice(ctx, "Could not load that movie right now. Please try again in a moment.")
-        return
-    if not movie:
-        notice(ctx, "That movie could not be found.")
-        return
-    try:
-        avail = SITE_CLIENT.find_movie(movie)
-    except SiteDown as e:
-        log.warning("availability unknown for %s: %s", movie["id"], e)
-        avail = {"status": "unknown"}
-
-    caption = build_caption(movie, avail["status"])
-    markup = {"inline_keyboard": card_keyboard(movie, avail, ctx.user.id)}
-    base = {**base_params(ctx), "caption": caption, "parse_mode": "HTML", "reply_markup": markup}
-
-    def remember(sent):
-        photos = (sent or {}).get("photo") or []
-        if photos:
-            if len(_file_ids) > 500:
-                _file_ids.pop(next(iter(_file_ids)))
-            _file_ids[movie["id"]] = photos[-1]["file_id"]
-
-    try:
-        cached = _file_ids.get(movie["id"])
-        if cached:
-            try:
-                remember(tg("sendPhoto", {**base, "photo": cached}))
-                return
-            except Exception as e:
-                log.debug("cached photo rejected (%s); rebuilding", e)
-                _file_ids.pop(movie["id"], None)
-        if Image is not None and COMPOSE_IMAGES:
-            poster = tmdb_image(movie["poster_path"]) if movie["poster_path"] else None
-            card = compose_card(poster)
-            if card:
-                remember(tg("sendPhoto", base, files={"photo": (f"movie-{movie['id']}.jpg", card, "image/jpeg")}))
-                return
-        if movie["poster_path"]:
-            remember(tg("sendPhoto", {**base, "photo": tmdb_image_url(movie["poster_path"])}))
-            return
-    except Exception as e:
-        log.warning("photo card failed for %s, sending text instead: %s", movie["id"], e)
-    send_text(ctx, caption, reply_markup=markup)
+    sent = send_text(ctx, prompt_text(query, ctx.user.name), reply_markup={"inline_keyboard": category_keyboard(ctx.user.id)})
+    sess_put(ctx.chat_id, sent["message_id"], query, ctx.user.id)
+    log.info('search "%s" by %s', query, ctx.user.id)
 
 
 def on_callback(cq):
@@ -1009,52 +1048,84 @@ def on_callback(cq):
         tg_quiet("answerCallbackQuery", params)
 
     msg = cq.get("message")
-    if not msg:
+    if not msg or not chat_allowed(msg["chat"]["id"]):
         return answer()
-    reply_to = (msg.get("reply_to_message") or {}).get("message_id")
-    ctx = make_ctx(msg, user_of(cq["from"]), reply_to)
-    parts = str(cq.get("data") or "").split(":")
+    uid = cq["from"]["id"]
+    ctx = make_ctx(msg, user_of(cq["from"]), None)
+    data = str(cq.get("data") or "")
+    parts = data.split(":")
     kind = parts[0]
     owner = parts[-1] if len(parts) > 1 else ""
-    owns = owner.lstrip("-").isdigit() and int(owner) == cq["from"]["id"]
-    delete = lambda: tg_quiet("deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
+    owns = (owner.lstrip("-").isdigit() and int(owner) == uid) or uid in ADMIN_IDS
+    mid = {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]}
 
-    if kind == "pick":
-        if not owns:
-            return answer("This menu belongs to someone else. Send /s Movie Name to search.")
-        answer()
-        delete()
-        return send_card(ctx, int(parts[1]))
+    if kind in ("c", "b", "x", "r") and not owns:
+        return answer("මෙම menu එක වෙනත් අයෙකුගේ. ඔබට සෙවීමට නම type කරන්න. (This menu belongs to someone else.)", True)
+
     if kind == "x":
-        if not owns:
-            return answer("This menu belongs to someone else.")
         answer()
-        return delete()
-    if kind == "req" and len(parts) > 1 and parts[1].isdigit():
-        return handle_request(cq, msg, ctx, int(parts[1]), answer)
+        return tg_quiet("deleteMessage", mid)
+
+    if kind == "b":
+        sess = sess_get(msg)
+        if not sess:
+            return answer("⚠️ කාලය ඉකුත් විය. නැවත සොයන්න. (Expired, please search again.)", True)
+        answer()
+        return tg_quiet("editMessageText", {**mid, "text": prompt_text(sess["q"], ctx.user.name), "parse_mode": "HTML", "reply_markup": {"inline_keyboard": category_keyboard(sess["uid"])}})
+
+    if kind == "c" and len(parts) == 3 and parts[1] in ("movie", "tv"):
+        k = parts[1]
+        sess = sess_get(msg)
+        if not sess:
+            return answer("⚠️ කාලය ඉකුත් විය. නැවත සොයන්න. (Expired, please search again.)", True)
+        query = sess["q"]
+        try:
+            good = search_kind(query, k)
+            if not good:
+                other = "tv" if k == "movie" else "movie"
+                try:
+                    alt = search_kind(query, other)
+                except Exception:
+                    alt = []
+                if alt:  # wrong category -> popup alert like the screenshot
+                    return answer(f"⚠️ මෙම නමින් {KIND_PLURAL[k]} හමු නොවීය!\nකරුණාකර {KIND_LABEL[other]} බටන් එක ඔබා බලන්න.", True)
+                return answer("⚠️ කිසිවක් හමු නොවීය! නම හෝ වර්ෂය පරීක්ෂා කර නැවත උත්සාහ කරන්න.\n(No results found)", True)
+            rows = annotate(good, k)
+        except Exception:
+            log.exception('search failed for "%s"', query)
+            return answer("Search is temporarily unavailable. Please try again in a moment.", True)
+        answer()
+        n_site = sum(1 for _, av in rows if av["status"] == "available")
+        try:
+            tg("editMessageText", {**mid, "text": results_text(query, k, n_site, len(rows) - n_site), "parse_mode": "HTML", "reply_markup": {"inline_keyboard": results_keyboard(rows, k, sess["uid"])}})
+        except TgError as e:
+            log.warning("could not show results: %s", e)
+        return
+
+    if kind == "r" and len(parts) == 4 and parts[1] in ("movie", "tv") and parts[2].isdigit():
+        return handle_request(cq, msg, ctx, parts[1], int(parts[2]), data, answer)
     answer()
 
 
-def handle_request(cq, msg, ctx, tmdb_id, answer):
+def handle_request(cq, msg, ctx, kind, tmdb_id, data, answer):
     if not cooldown_ok("request", cq["from"]["id"], 1.5):
         return answer("One moment, please.")
     try:
-        movie = tmdb_details(tmdb_id)
+        movie = tmdb_details(tmdb_id, kind)
     except Exception:
         log.exception("request: TMDB failed for %s", tmdb_id)
-        return answer("Could not load that movie. Please try again.", True)
+        return answer("Could not load that title. Please try again.", True)
     if not movie:
-        return answer("That movie could not be found.", True)
+        return answer("That title could not be found.", True)
 
-    # It may have been added since the card was posted - never file a pointless request.
+    # It may have been added since the list was posted - never file a pointless request.
     try:
-        avail = SITE_CLIENT.find_movie(movie)
+        avail = SITE_CLIENT.find_item(movie, kind)
     except SiteDown:
-        return answer("MovieManiaLK could not be reached to verify this request. Please try again shortly.", True)
+        return answer("Site එක සමඟ සම්බන්ධ විය නොහැකි විය. පසුව උත්සාහ කරන්න. (Could not verify, try again shortly.)", True)
     if avail["status"] == "available":
-        answer(f"Good news: \"{movie['title']}\" is already on MovieManiaLK.", True)
-        tg_quiet("editMessageReplyMarkup", {"chat_id": ctx.chat_id, "message_id": msg["message_id"], "reply_markup": {"inline_keyboard": [[{"text": "WATCH ON MOVIEMANIALK", "url": avail["url"]}]]}})
-        return
+        answer(f"සුභ ආරංචියක්! \"{movie['title']}\" දැනටමත් Site එකේ ඇත. (Already on the site.)", True)
+        return swap_button(msg, data, {"text": f"✅ {truncate(movie['title'], 40)}", "url": avail["url"], "style": "success"})
 
     try:
         status, count = STORE.add_request(movie, ctx.user, SimpleNamespace(id=ctx.chat_id, type=ctx.chat_type, title=ctx.chat_title))
@@ -1064,25 +1135,30 @@ def handle_request(cq, msg, ctx, tmdb_id, answer):
 
     label = f"{movie['title']} ({movie['year']})" if movie["year"] else movie["title"]
     if status == "duplicate":
-        return answer(f"You have already requested {label}. It will be added as soon as possible.", True)
+        return answer(f"ඔබ දැනටමත් {label} request කර ඇත. (Already requested.)", True)
 
-    answer(f"Request received for {label}. Thank you!", True)
-    if ctx.chat_type == "private":
-        tg_quiet("editMessageReplyMarkup", {"chat_id": ctx.chat_id, "message_id": msg["message_id"], "reply_markup": {"inline_keyboard": [[{"text": "REQUEST SUBMITTED", "callback_data": "noop"}]]}})
-
+    answer(f"✅ {label} සඳහා request එක ලැබුණා. ස්තුතියි! (Request received.)", True)
+    swap_button(msg, data, {"text": f"✔️ Requested: {truncate(movie['title'], 36)}", "callback_data": "noop"})
     notify_admins(movie, ctx, count)
     if status == "created" and MIRROR:
         threading.Thread(target=SITE_CLIENT.submit_request, args=(movie, ctx.user), daemon=True).start()
 
 
+def swap_button(msg, data, new_button):
+    rows = ((msg.get("reply_markup") or {}).get("inline_keyboard")) or []
+    out = [[new_button if b.get("callback_data") == data else b for b in row] for row in rows]
+    tg_quiet("editMessageReplyMarkup", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"], "reply_markup": {"inline_keyboard": out}})
+
+
 def notify_admins(movie, ctx, count):
     where = "Private chat" if ctx.chat_type == "private" else f"{esc(ctx.chat_title or 'Group')} ({esc(ctx.chat_type)})"
     who = f'<a href="tg://user?id={ctx.user.id}">{esc(ctx.user.name)}</a>' + (f" @{esc(ctx.user.username)}" if ctx.user.username else "")
+    kind = movie.get("kind", "movie")
     text = "\n".join(
         [
-            "<b>New movie request</b>",
+            f"<b>New {'series' if kind == 'tv' else 'movie'} request</b>",
             f"<b>{esc(movie['title'])}</b>" + (f" ({esc(movie['year'])})" if movie["year"] else ""),
-            f'TMDB: <a href="https://www.themoviedb.org/movie/{movie["id"]}">{movie["id"]}</a>',
+            f'TMDB: <a href="https://www.themoviedb.org/{kind}/{movie["id"]}">{kind}:{movie["id"]}</a>',
             f"By: {who}",
             f"From: {where}",
             f"Requests for this title: {count}",
@@ -1108,18 +1184,18 @@ def admin_requests(ctx):
     lines = [f"{i}. <b>{esc(t)}</b>" + (f" ({esc(y)})" if y else "") + f" · {n} request{'s' if n > 1 else ''} · <code>{tid}</code>" for i, (tid, t, y, n) in enumerate(rows, 1)]
     total = STORE.pending_total()
     more = f"\n…and {total - len(rows)} more" if total > len(rows) else ""
-    send_text(ctx, f"<b>Pending requests ({total})</b>\n" + "\n".join(lines) + more + "\n\nMark one as added: /done &lt;tmdb id&gt;")
+    send_text(ctx, f"<b>Pending requests ({total})</b>\n" + "\n".join(lines) + more + "\n\nMark one as added: /done &lt;id&gt;  (series ids look like tv:1234)")
 
 
 def admin_done(ctx, args):
     if ctx.chat_type != "private" or ctx.user.id not in ADMIN_IDS:
         return
-    tid = (args.split() or [""])[0]
-    if not tid.isdigit():
-        send_text(ctx, "Usage: /done &lt;tmdb id&gt;")
+    tid = (args.split() or [""])[0].lower()
+    if not re.fullmatch(r"(?:tv:)?\d+", tid):
+        send_text(ctx, "Usage: /done &lt;id&gt;  e.g. /done 603 or /done tv:1399")
         return
     title = STORE.mark_done(tid)
-    send_text(ctx, f"Marked as added: <b>{esc(title)}</b>" if title else "No request with that TMDB id.")
+    send_text(ctx, f"Marked as added: <b>{esc(title)}</b>" if title else "No request with that id.")
 
 
 # ============================================================================ runtime
@@ -1137,6 +1213,8 @@ def safe_handle(update):
             on_callback(update["callback_query"])
         elif "my_chat_member" in update:
             m = update["my_chat_member"]
+            if ALLOWED_CHATS and m["chat"]["type"] != "private" and m["chat"]["id"] not in ALLOWED_CHATS and m["new_chat_member"]["status"] in ("member", "administrator"):
+                tg_quiet("leaveChat", {"chat_id": m["chat"]["id"]})
             log.info('membership change in "%s" (%s): %s -> %s', m["chat"].get("title") or m["chat"]["id"], m["chat"]["type"], m["old_chat_member"]["status"], m["new_chat_member"]["status"])
     except Exception:
         log.exception("update %s failed", update.get("update_id"))
@@ -1184,8 +1262,6 @@ def main():
         sys.exit(1)
     if ON_RAILWAY and not _env("RAILWAY_VOLUME_MOUNT_PATH") and not _env("DATA_DIR"):
         log.warning("No Railway Volume detected: requests.db will be lost on every redeploy. Attach a Volume (mount path /data).")
-    if Image is None:
-        log.info("Pillow not installed: cards use the plain TMDB poster (add Pillow to requirements.txt for the logo header).")
 
     STORE = Store(DATA_DIR)
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
@@ -1195,9 +1271,11 @@ def main():
         ME.update(tg("getMe"))
         log.info("logged in as @%s (id %s)", ME["username"], ME["id"])
         tg("deleteWebhook", {"drop_pending_updates": False})
-        base = [{"command": "s", "description": "Search a movie, e.g. /s Dude 2025"}, {"command": "help", "description": "How to use the bot"}]
+        base = [{"command": "s", "description": "Search a movie or series, e.g. /s Dude 2025"}, {"command": "start", "description": "About the bot"}, {"command": "help", "description": "Commands and help"}]
         tg_quiet("setMyCommands", {"commands": base})
-        tg_quiet("setMyCommands", {"commands": base[:1], "scope": {"type": "all_group_chats"}})
+        tg_quiet("setMyCommands", {"commands": [base[0], base[2]], "scope": {"type": "all_group_chats"}})
+        if not ALLOWED_CHATS:
+            log.warning("ALLOWED_CHAT_ID is not set: the bot will stay silent everywhere. Add the bot to your group, send /id as admin and set ALLOWED_CHAT_ID.")
         for admin in ADMIN_IDS:
             if tg_quiet("getChat", {"chat_id": admin}) is None:
                 log.warning("Admin %s has not started this bot yet - open @%s and press Start, otherwise request alerts cannot be delivered.", admin, ME["username"])
