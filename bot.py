@@ -1006,6 +1006,12 @@ def on_message(msg):
 
     # ---- group lock ----
     if not chat_allowed(ctx.chat_id):
+        if is_admin and ctx.chat_type != "private":  # admin testing in some other group: explain instead of staying silent / leaving
+            if not ALLOWED_CHATS:
+                send_text(ctx, f"⚙️ Bot configure කර නැහැ.\nENV එකට මෙය දාන්න:\n<code>ALLOWED_CHAT_ID={ctx.chat_id}</code>")
+            else:
+                send_text(ctx, f"⚠️ මෙම group එක allowed නැහැ.\nමෙහි ID: <code>{ctx.chat_id}</code>\nAllowed: <code>{', '.join(map(str, sorted(ALLOWED_CHATS)))}</code>\n(Admin නිසා leave වුණේ නැහැ. අනිත් අයට bot වැඩ කරන්නේ නැහැ.)")
+            return
         if not ALLOWED_CHATS:
             if ctx.chat_id not in _warned:
                 _warned.add(ctx.chat_id)
