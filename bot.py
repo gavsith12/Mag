@@ -260,18 +260,34 @@ def tmdb_details(item_id, kind="movie"):
     if hit is not None:
         return hit
     try:
-        d = tmdb_get(f"/{'tv' if kind == 'tv' else 'movie'}/{urllib.parse.quote(str(item_id))}", language="en-US")
+        d = tmdb_get(f"/{'tv' if kind == 'tv' else 'movie'}/{urllib.parse.quote(str(item_id))}", language="en-US", append_to_response="credits")
     except TmdbNotFound:
         return None
-    date = d.get("first_air_date") if kind == "tv" else d.get("release_date")
+    tv = kind == "tv"
+    date = d.get("first_air_date") if tv else d.get("release_date")
+    credits = d.get("credits") or {}
+    lang = next((l for l in d.get("spoken_languages") or [] if l.get("iso_639_1") == d.get("original_language")), None)
+    runtime = int(d.get("runtime") or 0) if not tv else int((d.get("episode_run_time") or [0])[0] or 0)
+    makers = [c["name"] for c in d.get("created_by") or []][:2] if tv else [c["name"] for c in credits.get("crew") or [] if c.get("job") == "Director"][:2]
     item = {
         "id": d["id"],
         "kind": kind,
-        "key": f"tv:{d['id']}" if kind == "tv" else str(d["id"]),
-        "title": (d.get("name") if kind == "tv" else d.get("title")) or d.get("original_title") or d.get("original_name") or "Untitled",
-        "original_title": (d.get("original_name") if kind == "tv" else d.get("original_title")) or "",
+        "key": f"tv:{d['id']}" if tv else str(d["id"]),
+        "title": (d.get("name") if tv else d.get("title")) or d.get("original_title") or d.get("original_name") or "Untitled",
+        "original_title": (d.get("original_name") if tv else d.get("original_title")) or "",
         "year": str(date or "")[:4],
+        "overview": (d.get("overview") or "").strip(),
+        "rating": float(d.get("vote_average") or 0),
+        "votes": int(d.get("vote_count") or 0),
+        "runtime": runtime,
+        "seasons": int(d.get("number_of_seasons") or 0) if tv else 0,
+        "episodes": int(d.get("number_of_episodes") or 0) if tv else 0,
+        "genres": [g["name"] for g in d.get("genres") or []],
+        "language": (lang or {}).get("english_name") or (d.get("original_language") or "").upper(),
         "poster_path": d.get("poster_path"),
+        "maker_label": "Creator" if tv else "Director",
+        "makers": ", ".join(makers),
+        "cast": [c["name"] for c in (credits.get("cast") or [])[:4]],
     }
     return _detail_cache.set(key, item)
 
@@ -729,6 +745,7 @@ _warned = set()
 
 KIND_ICON = {"movie": "🎬", "tv": "📺"}
 KIND_LABEL = {"movie": "🎬 Movie (චිත්‍රපට)", "tv": "📺 Series (කතාමාලා)"}
+KIND_BTN = {"movie": "🎬  Movie  •  චිත්‍රපට", "tv": "📺  Series  •  කතාමාලා"}
 KIND_PLURAL = {"movie": "Movies", "tv": "Series"}
 
 
@@ -828,10 +845,10 @@ def prompt_text(query, name):
 def category_keyboard(uid):
     return [
         [
-            {"text": KIND_LABEL["movie"], "callback_data": f"c:movie:{uid}", "style": "success"},  # green
-            {"text": KIND_LABEL["tv"], "callback_data": f"c:tv:{uid}", "style": "danger"},  # red
+            {"text": KIND_BTN["movie"], "callback_data": f"c:movie:{uid}", "style": "success"},  # green
+            {"text": KIND_BTN["tv"], "callback_data": f"c:tv:{uid}", "style": "danger"},  # red
         ],
-        [{"text": "❌ වසන්න (Close)", "callback_data": f"x:{uid}"}],
+        [{"text": "✖️  වසන්න  •  Close", "callback_data": f"x:{uid}", "style": "primary"}],
     ]
 
 
@@ -849,29 +866,31 @@ def results_text(query, kind, n_site, n_missing):
 def results_keyboard(rows, kind, uid):
     kb = []
     for item, av in rows:
-        label = truncate(f"{item['title']}" + (f" ({item['year']})" if item["year"] else ""), 48)
+        label = truncate(f"{item['title']}" + (f" ({item['year']})" if item["year"] else ""), 40)
         if av["status"] == "available":
-            kb.append([{"text": f"✅ {KIND_ICON[kind]} {label}", "url": av["url"], "style": "success"}])
+            kb.append([{"text": f"✅  {KIND_ICON[kind]}  {label}  ▶️", "callback_data": f"v:{kind}:{item['id']}:{uid}", "style": "success"}])
         else:
-            kb.append([{"text": f"➕ {label} • Request", "callback_data": f"r:{kind}:{item['id']}:{uid}", "style": "danger"}])
+            kb.append([{"text": f"📥  {label}  •  Request", "callback_data": f"r:{kind}:{item['id']}:{uid}", "style": "danger"}])
     kb.append(
         [
-            {"text": "⬅️ ආපසු (Back)", "callback_data": f"b:{uid}"},
-            {"text": "❌ වසන්න (Close)", "callback_data": f"x:{uid}"},
+            {"text": "⬅️  ආපසු  •  Back", "callback_data": f"b:{uid}", "style": "primary"},
+            {"text": "✖️  වසන්න  •  Close", "callback_data": f"x:{uid}", "style": "danger"},
         ]
     )
     return kb
 
 
 def mention(u):
+    if u.get("username"):
+        return f"@{esc(u['username'])}"
     name = display_name(u)
     return f'<a href="tg://user?id={u["id"]}">{esc(truncate(name, 40))}</a>'
 
 
 def welcome_body(who=""):
     return (
-        "<b>🎬 Welcome to MovieManiaLK!</b>\n"
-        + (f"{who}\n" if who else "")
+        (f"🎉 හායි {who} !\n\n" if who else "")
+        + "<b>🎬 Welcome to MovieManiaLK!</b>\n"
         + "\nඅපගේ Community එකට සාදරයෙන් පිළිගන්නවා!\n\n"
         "දැන් ඔයාට Movie සහ TV Series සොයාගැනීමට අපේ Finder Bot භාවිතා කරන්න පුළුවන්.\n\n"
         "🔎 <b>Search Commands</b>\n"
@@ -884,9 +903,9 @@ def welcome_body(who=""):
 
 
 def site_markup(with_group=False):
-    rows = [[{"text": "🎞 MOVIEMANIALK • Discover • Search • Explore", "url": SITE}]]
+    rows = [[{"text": "🎞  MOVIEMANIALK  •  Discover  •  Search  •  Explore", "url": SITE, "style": "primary"}]]
     if with_group and GROUP_LINK:
-        rows.append([{"text": "👥 Join our Community", "url": GROUP_LINK}])
+        rows.append([{"text": "👥  Join our Community", "url": GROUP_LINK, "style": "success"}])
     return {"inline_keyboard": rows}
 
 
@@ -925,7 +944,7 @@ def on_membership(msg):
     if joined:
         who = ", ".join(mention(u) for u in joined[:5])
         try:
-            sent = send_text(ctx, welcome_body(f"👋 {who}"), reply_markup=site_markup())
+            sent = send_text(ctx, welcome_body(who), reply_markup=site_markup())
             delete_later(chat["id"], sent["message_id"], WELCOME_DELETE)
         except Exception as e:
             log.warning("welcome failed: %s", e)
@@ -936,6 +955,84 @@ def on_membership(msg):
             delete_later(chat["id"], sent["message_id"], LEAVE_DELETE)
         except Exception as e:
             log.warning("leave message failed: %s", e)
+
+
+def build_caption(m, limit=1024):
+    kind = m.get("kind", "movie")
+    lines = [f"{KIND_ICON[kind]} <b>{esc(m['title'])}</b>" + (f" <i>({esc(m['year'])})</i>" if m["year"] else "")]
+    if m["original_title"] and m["original_title"] != m["title"] and len(m["original_title"]) <= 60:
+        lines.append(f"<i>{esc(m['original_title'])}</i>")
+    lines.append("")
+    if m["votes"] > 0:
+        v = m["votes"]
+        votes = f"{v / 1e6:.1f}M" if v >= 1e6 else (f"{v / 1000:.0f}K" if v >= 10000 else f"{v / 1000:.1f}K") if v >= 1000 else str(v)
+        rows = [("⭐ Rating", f"{m['rating']:.1f}/10 · {votes} votes")]
+    else:
+        rows = [("⭐ Rating", "Not rated yet")]
+    if m["runtime"]:
+        h, mi = divmod(m["runtime"], 60)
+        rows.append(("⏱ Runtime" if kind == "movie" else "⏱ Episode", f"{h}h {mi:02d}m" if h else f"{mi}m"))
+    if m["seasons"]:
+        rows.append(("📺 Seasons", f"{m['seasons']}" + (f" · {m['episodes']} episodes" if m["episodes"] else "")))
+    if m["genres"]:
+        rows.append(("🎭 Genre", ", ".join(m["genres"][:3])))
+    if m["language"]:
+        rows.append(("🗣 Language", m["language"]))
+    if m["makers"]:
+        rows.append((f"🎬 {m['maker_label']}", m["makers"]))
+    if m["cast"]:
+        rows.append(("👥 Cast", ", ".join(m["cast"])))
+    lines += [f"<b>{k}:</b> {esc(v)}" for k, v in rows]
+    footer = ["", "✅ <b>Sinhala Subtitles – Available on MovieManiaLK</b>", "👇 පහළ බටන් එක ඔබා බලන්න / බාගන්න (Tap below to watch or download)"]
+
+    def compose(omax):
+        parts = list(lines)
+        if m["overview"] and omax > 0:
+            parts += ["", f"<blockquote>{esc(truncate(m['overview'], omax))}</blockquote>"]
+        return "\n".join(parts + footer)
+
+    omax = 420
+    text = compose(omax)
+    while len(re.sub(r"<[^>]+>", "", text)) > limit - 20 and omax > 0:
+        omax -= 40
+        text = compose(omax)
+    return text
+
+
+def send_details(ctx, msg, kind, tmdb_id, answer):
+    try:
+        movie = tmdb_details(tmdb_id, kind)
+    except Exception:
+        log.exception("details: TMDB failed for %s", tmdb_id)
+        return answer("Could not load details. Please try again.", True)
+    if not movie:
+        return answer("That title could not be found.", True)
+    try:
+        avail = SITE_CLIENT.find_item(movie, kind)
+    except SiteDown:
+        return answer("Site එක සමඟ සම්බන්ධ විය නොහැකි විය. පසුව උත්සාහ කරන්න.", True)
+    if avail["status"] != "available":
+        return answer("මෙය Site එකේ දැන් නැත. (Not on the site.)", True)
+    answer()
+    uid = ctx.user.id
+    rows = [[{"text": "📩  මෙතනින් ලබාගන්න  •  Download / Watch", "url": avail["url"], "style": "success"}]]
+    extra = [{"text": "🌐  Website", "url": SITE, "style": "primary"}]
+    if GROUP_LINK:
+        extra.append({"text": "👥  Community", "url": GROUP_LINK, "style": "primary"})
+    rows.append(extra)
+    rows.append([{"text": "✖️  වසන්න  •  Close", "callback_data": f"x:{uid}", "style": "danger"}])
+    markup = {"inline_keyboard": rows}
+    ctx.reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+    caption = build_caption(movie)
+    base = {**base_params(ctx), "caption": caption, "parse_mode": "HTML", "reply_markup": markup}
+    tg_quiet("deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
+    if movie["poster_path"]:
+        try:
+            tg("sendPhoto", {**base, "photo": tmdb_image_url(movie["poster_path"])})
+            return
+        except Exception as e:
+            log.warning("poster send failed for %s: %s", tmdb_id, e)
+    send_text(ctx, caption, reply_markup=markup)
 
 
 # ============================================================================ search
@@ -1065,7 +1162,7 @@ def on_callback(cq):
     owns = (owner.lstrip("-").isdigit() and int(owner) == uid) or uid in ADMIN_IDS
     mid = {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]}
 
-    if kind in ("c", "b", "x", "r") and not owns:
+    if kind in ("c", "b", "x", "r", "v") and not owns:
         return answer("මෙම menu එක වෙනත් අයෙකුගේ. ඔබට සෙවීමට නම type කරන්න. (This menu belongs to someone else.)", True)
 
     if kind == "x":
@@ -1108,6 +1205,9 @@ def on_callback(cq):
             log.warning("could not show results: %s", e)
         return
 
+    if kind == "v" and len(parts) == 4 and parts[1] in ("movie", "tv") and parts[2].isdigit():
+        return send_details(ctx, msg, parts[1], int(parts[2]), answer)
+
     if kind == "r" and len(parts) == 4 and parts[1] in ("movie", "tv") and parts[2].isdigit():
         return handle_request(cq, msg, ctx, parts[1], int(parts[2]), data, answer)
     answer()
@@ -1131,7 +1231,7 @@ def handle_request(cq, msg, ctx, kind, tmdb_id, data, answer):
         return answer("Site එක සමඟ සම්බන්ධ විය නොහැකි විය. පසුව උත්සාහ කරන්න. (Could not verify, try again shortly.)", True)
     if avail["status"] == "available":
         answer(f"සුභ ආරංචියක්! \"{movie['title']}\" දැනටමත් Site එකේ ඇත. (Already on the site.)", True)
-        return swap_button(msg, data, {"text": f"✅ {truncate(movie['title'], 40)}", "url": avail["url"], "style": "success"})
+        return swap_button(msg, data, {"text": f"✅  {truncate(movie['title'], 34)}  ▶️", "url": avail["url"], "style": "success"})
 
     try:
         status, count = STORE.add_request(movie, ctx.user, SimpleNamespace(id=ctx.chat_id, type=ctx.chat_type, title=ctx.chat_title))
@@ -1144,7 +1244,7 @@ def handle_request(cq, msg, ctx, kind, tmdb_id, data, answer):
         return answer(f"ඔබ දැනටමත් {label} request කර ඇත. (Already requested.)", True)
 
     answer(f"✅ {label} සඳහා request එක ලැබුණා. ස්තුතියි! (Request received.)", True)
-    swap_button(msg, data, {"text": f"✔️ Requested: {truncate(movie['title'], 36)}", "callback_data": "noop"})
+    swap_button(msg, data, {"text": f"✔️  Requested  •  {truncate(movie['title'], 30)}", "callback_data": "noop", "style": "primary"})
     notify_admins(movie, ctx, count)
     if status == "created" and MIRROR:
         threading.Thread(target=SITE_CLIENT.submit_request, args=(movie, ctx.user), daemon=True).start()
