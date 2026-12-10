@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CineVerse Hub Telegram Bot  -  single file, Python standard library only.
+MovieManiaLK Hub Telegram Bot  -  single file, Python standard library only.
 
 Works ONLY inside the allowed group (ALLOWED_CHAT_ID). Any other group -> the bot leaves; private chat -> polite notice.
 
@@ -13,7 +13,8 @@ Environment variables:
     BOT_TOKEN, TMDB_API_KEY, ADMIN_ID, ALLOWED_CHAT_ID   (required)
     GROUP_LINK  SITE_URL  SEARCH_ON_PLAIN_TEXT=true  SITE_SERIES_TYPE=tv  SITE_SERIES_PATH=series  SITE_SERIES_DETAIL_PATH=/api/movie
     DATA_DIR  MIRROR_REQUESTS_TO_SITE=true  CATALOG_TTL_SECONDS=120  SEARCH_COOLDOWN_SECONDS=4  LOG_LEVEL=INFO
-Welcome on join, goodbye on leave (WELCOME_DELETE_SECONDS=180, LEAVE_DELETE_SECONDS=30, 0 = keep). /start, /help in private chat.
+All bot messages auto-delete after AUTO_DELETE_SECONDS=1800 (30 min).
+Welcome on join, goodbye on leave (WELCOME_DELETE_SECONDS=1800, LEAVE_DELETE_SECONDS=30, 0 = keep). /start, /help in private chat.
 Admin: /id (anywhere, shows chat id)   /requests  /done <id>  (private chat)
 """
 
@@ -62,7 +63,8 @@ PLAIN_TEXT = _env("SEARCH_ON_PLAIN_TEXT", "true").lower() != "false"
 SERIES_TYPE = _env("SITE_SERIES_TYPE", "tv")  # value of ?type= for series on /api/movies
 SERIES_PATH = _env("SITE_SERIES_PATH", "series")  # page path: {SITE}/<path>/<id>-sinhala-subtitles
 SERIES_DETAIL = _env("SITE_SERIES_DETAIL_PATH", "/api/movie")
-WELCOME_DELETE = float(_env("WELCOME_DELETE_SECONDS", "180") or 0)  # 0 = keep forever
+AUTO_DELETE = float(_env("AUTO_DELETE_SECONDS", "1800") or 0)  # every bot message is deleted after this (default 30 min, 0 = never)
+WELCOME_DELETE = float(_env("WELCOME_DELETE_SECONDS", "1800") or 0)
 LEAVE_DELETE = float(_env("LEAVE_DELETE_SECONDS", "30") or 0)
 ON_RAILWAY = bool(_env("RAILWAY_ENVIRONMENT") or _env("RAILWAY_PROJECT_ID"))
 
@@ -648,6 +650,7 @@ class Store:
                 chat_id INTEGER, chat_type TEXT, chat_title TEXT, at TEXT,
                 PRIMARY KEY(tmdb_id, user_id));
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS deletions(chat_id INTEGER, message_id INTEGER, due REAL, PRIMARY KEY(chat_id, message_id));
             """
         )
         n = self.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
@@ -703,6 +706,18 @@ class Store:
             if row:
                 self.db.execute("UPDATE requests SET status='fulfilled', updated_at=? WHERE tmdb_id=?", (datetime.now(timezone.utc).isoformat(), str(tmdb_id)))
             return row[0] if row else None
+
+    def schedule_delete(self, chat_id, message_id, due):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO deletions VALUES(?,?,?)", (chat_id, message_id, due))
+
+    def due_deletions(self, now, limit=50):
+        with self.lock:
+            return self.db.execute("SELECT chat_id, message_id FROM deletions WHERE due<=? ORDER BY due LIMIT ?", (now, limit)).fetchall()
+
+    def drop_deletion(self, chat_id, message_id):
+        with self.lock:
+            self.db.execute("DELETE FROM deletions WHERE chat_id=? AND message_id=?", (chat_id, message_id))
 
     def get_offset(self, bot_id):
         with self.lock:
@@ -779,18 +794,32 @@ def base_params(ctx):
     return p
 
 
+def delete_later(chat_id, message_id, seconds):
+    """Persistent (SQLite) delayed delete: survives bot restarts."""
+    if seconds > 0 and STORE is not None:
+        STORE.schedule_delete(chat_id, message_id, time.time() + seconds)
+
+
+def auto_delete(ctx, sent):
+    """Bot messages vanish after AUTO_DELETE seconds (admin private chats are kept)."""
+    if not sent or not AUTO_DELETE:
+        return
+    if ctx.chat_type == "private" and ctx.user is not None and ctx.user.id in ADMIN_IDS:
+        return
+    delete_later(ctx.chat_id, sent["message_id"], AUTO_DELETE)
+
+
 def send_text(ctx, text, **extra):
-    return tg("sendMessage", {**base_params(ctx), "text": text, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}, **extra})
+    sent = tg("sendMessage", {**base_params(ctx), "text": text, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}, **extra})
+    auto_delete(ctx, sent)
+    return sent
 
 
 def notice(ctx, text):
     """Short hints vanish by themselves in groups so the chat stays clean."""
     sent = send_text(ctx, text)
     if ctx.chat_type != "private":
-        t = threading.Timer(EPHEMERAL_SECONDS, lambda: tg_quiet("deleteMessage", {"chat_id": ctx.chat_id, "message_id": sent["message_id"]}))
-        t.daemon = True
-        _timers.add(t)
-        t.start()
+        delete_later(ctx.chat_id, sent["message_id"], EPHEMERAL_SECONDS)
     return sent
 
 
@@ -925,15 +954,6 @@ def help_text(is_admin=False):
     return t
 
 
-def delete_later(chat_id, message_id, seconds):
-    if seconds <= 0:
-        return
-    t = threading.Timer(seconds, lambda: tg_quiet("deleteMessage", {"chat_id": chat_id, "message_id": message_id}))
-    t.daemon = True
-    _timers.add(t)
-    t.start()
-
-
 def on_membership(msg):
     """Join -> welcome message, leave -> goodbye. Only in the allowed group."""
     chat = msg["chat"]
@@ -1028,7 +1048,7 @@ def send_details(ctx, msg, kind, tmdb_id, answer):
     tg_quiet("deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
     if movie["poster_path"]:
         try:
-            tg("sendPhoto", {**base, "photo": tmdb_image_url(movie["poster_path"])})
+            auto_delete(ctx, tg("sendPhoto", {**base, "photo": tmdb_image_url(movie["poster_path"])}))
             return
         except Exception as e:
             log.warning("poster send failed for %s: %s", tmdb_id, e)
@@ -1119,7 +1139,7 @@ def on_message(msg):
             tg_quiet("leaveChat", {"chat_id": ctx.chat_id})
         elif cooldown_ok("blocked", ctx.user.id, 30):
             link = f'\n👉 <a href="{esc(GROUP_LINK)}">Join the group</a>' if GROUP_LINK else ""
-            send_text(ctx, "⚠️ මෙම Bot වැඩ කරන්නේ CineVerse Hub group එකේ පමණි.\n<i>(This bot only works inside our Telegram group.)</i>" + link)
+            send_text(ctx, "⚠️ මෙම Bot වැඩ කරන්නේ Moviemanialk Hub group එකේ පමණි.\n<i>(This bot only works inside our Telegram group.)</i>" + link)
         return
 
     # ---- allowed group ----
@@ -1326,6 +1346,17 @@ def safe_handle(update):
         log.exception("update %s failed", update.get("update_id"))
 
 
+def deletion_loop():
+    while not STOP.is_set():
+        try:
+            for chat_id, mid in STORE.due_deletions(time.time()):
+                tg_quiet("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+                STORE.drop_deletion(chat_id, mid)
+        except Exception as e:
+            log.debug("deletion loop: %s", e)
+        STOP.wait(10)
+
+
 def poll_loop():
     global EXIT_CODE
     offset = STORE.get_offset(ME["id"])
@@ -1391,6 +1422,7 @@ def main():
         sys.exit(1)
 
     threading.Thread(target=poll_loop, daemon=True, name="poller").start()
+    threading.Thread(target=deletion_loop, daemon=True, name="cleaner").start()
     STOP.wait()
 
     log.info("shutting down gracefully")
