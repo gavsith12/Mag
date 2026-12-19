@@ -32,7 +32,7 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.3
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 app = Client("uploader", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             workdir=DOWNLOAD_DIR)
+             workdir=DOWNLOAD_DIR, max_concurrent_transmissions=4)
 
 tasks: dict[str, asyncio.Task] = {}
 
@@ -155,12 +155,16 @@ async def process(client: Client, message: Message, url: str, task_id: str):
         path, name = await fetch_and_save(url, folder, status, markup)
 
         # ---- 3. Telegram Upload + progress ----
+        size = os.path.getsize(path)
+        await status.edit_text(
+            f"✅ Download සම්පූර්ණයි\n📄 {name}\n📦 {human(size)}\n\n"
+            f"⬆️ Telegram වෙත upload ආරම්භ වෙනවා...", reply_markup=markup)
         up = Progress(status, f"⬆️ Uploading\n📄 {name}", markup)
         await client.send_document(
             chat_id=message.chat.id,
             document=path,
             file_name=name,
-            caption=f"📄 {name}\n📦 {human(os.path.getsize(path))}",
+            caption=f"📄 {name}\n📦 {human(size)}",
             force_document=True,
             progress=up,
         )
