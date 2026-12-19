@@ -113,6 +113,16 @@ class Progress:
             log.debug("edit failed: %s", e)
 
 
+async def safe_edit(msg: Message, text: str, **kw):
+    """Message edit කරනවා; 'same content' සහ FloodWait errors නිකම් ignore කරනවා."""
+    try:
+        await msg.edit_text(text, **kw)
+    except (MessageNotModified, FloodWait):
+        pass
+    except Exception as e:
+        log.debug("edit failed: %s", e)
+
+
 async def fetch_and_save(url: str, folder: str, status: Message, markup):
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=90)
     async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": UA}) as s:
@@ -140,7 +150,7 @@ async def fetch_and_save(url: str, folder: str, status: Message, markup):
                 raise BotError(f"File එක {human(total)} — Telegram upload සීමාව "
                                f"({human(MAX_UPLOAD_BYTES)}) ඉක්මවයි.")
 
-            await status.edit_text(
+            await safe_edit(status, 
                 f"✅ Link එක වලංගුයි\n📄 {name}\n📦 "
                 f"{human(total) if total else 'Unknown size'}\n\n⬇️ Download ආරම්භ වෙනවා...",
                 reply_markup=markup)
@@ -179,7 +189,7 @@ async def refresh_positions():
             continue
         job.last_text = text
         try:
-            await job.status.edit_text(text, reply_markup=job.markup)
+            await safe_edit(job.status, text, reply_markup=job.markup)
         except FloodWait as e:
             await asyncio.sleep(min(e.value, 5))
         except Exception:
@@ -192,12 +202,12 @@ async def process(job: Job):
     folder = os.path.join(DOWNLOAD_DIR, job.id)
     os.makedirs(folder, exist_ok=True)
     try:
-        await status.edit_text("🔍 Link එක පරීක්ෂා කරනවා...", reply_markup=markup)
+        await safe_edit(status, "🔍 Link එක පරීක්ෂා කරනවා...", reply_markup=markup)
         path, name = await fetch_and_save(job.url, folder, status, markup)
 
         # ---- 3. Telegram Upload + progress ----
         size = os.path.getsize(path)
-        await status.edit_text(
+        await safe_edit(status, 
             f"✅ Download සම්පූර්ණයි\n📄 {name}\n📦 {human(size)}\n\n"
             f"⬆️ Telegram වෙත upload ආරම්භ වෙනවා...", reply_markup=markup)
         up = Progress(status, f"⬆️ Uploading\n📄 {name}", markup)
@@ -215,16 +225,16 @@ async def process(job: Job):
             progress=upload_cb,
         )
         # ---- 4. අවසන් ----
-        await status.edit_text(f"✅ Upload සම්පූර්ණයි!\n📄 {name}")
+        await safe_edit(status, f"✅ Upload සම්පූර්ණයි!\n📄 {name}")
     except asyncio.CancelledError:
-        await status.edit_text("🚫 Cancel කළා.")
+        await safe_edit(status, "🚫 Cancel කළා.")
     except BotError as e:
-        await status.edit_text(f"❌ {e}")
+        await safe_edit(status, f"❌ {e}")
     except aiohttp.ClientError as e:
-        await status.edit_text(f"❌ Network error: {e}")
+        await safe_edit(status, f"❌ Network error: {e}")
     except Exception as e:
         log.exception("task failed")
-        await status.edit_text(f"❌ Error: {type(e).__name__}: {e}")
+        await safe_edit(status, f"❌ Error: {type(e).__name__}: {e}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)   # storage නිදහස් කරනවා
 
@@ -292,7 +302,7 @@ async def on_cancel(_, q: CallbackQuery):
         job.cancelled = True
         waiting.remove(job)
         jobs.pop(job.id, None)
-        await job.status.edit_text("🚫 Queue එකෙන් ඉවත් කළා.")
+        await safe_edit(job.status, "🚫 Queue එකෙන් ඉවත් කළා.")
         asyncio.create_task(refresh_positions())
     elif job.task:                           # දැන් process වෙනවා නම්
         job.task.cancel()
