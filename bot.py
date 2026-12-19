@@ -8,7 +8,7 @@ import logging
 from urllib.parse import urlparse, unquote
 
 import aiohttp
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
@@ -27,6 +27,8 @@ DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "downloads")
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "2000")) * 1024 * 1024
 DISK_RESERVE = 100 * 1024 * 1024
 UPDATE_INTERVAL = 3  # seconds between progress edits
+MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "2"))   # එකවර process වෙන files ගාණ
+MAX_PER_USER = int(os.environ.get("MAX_PER_USER", "3"))       # එක user කෙනෙකුට queue එකේ තියෙන උපරිම files (0 = සීමාවක් නැහැ)
 URL_RE = re.compile(r"https?://\S+", re.I)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
 
@@ -34,7 +36,22 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 app = Client("uploader", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
              workdir=DOWNLOAD_DIR, max_concurrent_transmissions=4)
 
-tasks: dict[str, asyncio.Task] = {}
+
+class Job:
+    def __init__(self, client, message, url, markup):
+        self.id = uuid.uuid4().hex[:10]
+        self.client, self.message, self.url, self.markup = client, message, url, markup
+        self.user_id = message.from_user.id if message.from_user else message.chat.id
+        self.status = None
+        self.task = None
+        self.cancelled = False
+        self.last_text = ""
+
+
+queue: asyncio.Queue = asyncio.Queue()
+waiting: list[Job] = []          # පෙළේ ඉන්න jobs (පිළිවෙලට)
+running: dict[str, Job] = {}     # දැන් process වෙන jobs
+jobs: dict[str, Job] = {}        # සියලු active jobs
 
 
 class BotError(Exception):
@@ -146,13 +163,37 @@ async def fetch_and_save(url: str, folder: str, status: Message, markup):
             return path, name
 
 
-async def process(client: Client, message: Message, url: str, task_id: str):
-    folder = os.path.join(DOWNLOAD_DIR, task_id)
+def queue_text(job: Job) -> str:
+    pos = waiting.index(job) + 1
+    mine = sum(1 for j in waiting if j.user_id == job.user_id)
+    return ("⏳ ඔබේ file එක Queue එකට add කළා. ඉක්මනින් process කරනවා.\n\n"
+            f"🌍 Global position: {pos} | 👤 Your waiting: {mine}")
+
+
+async def refresh_positions():
+    for job in list(waiting):
+        if job not in waiting:
+            continue
+        text = queue_text(job)
+        if text == job.last_text:
+            continue
+        job.last_text = text
+        try:
+            await job.status.edit_text(text, reply_markup=job.markup)
+        except FloodWait as e:
+            await asyncio.sleep(min(e.value, 5))
+        except Exception:
+            pass
+        await asyncio.sleep(0.3)
+
+
+async def process(job: Job):
+    client, message, status, markup = job.client, job.message, job.status, job.markup
+    folder = os.path.join(DOWNLOAD_DIR, job.id)
     os.makedirs(folder, exist_ok=True)
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{task_id}")]])
-    status = await message.reply_text("🔍 Link එක පරීක්ෂා කරනවා...", reply_markup=markup, quote=True)
     try:
-        path, name = await fetch_and_save(url, folder, status, markup)
+        await status.edit_text("🔍 Link එක පරීක්ෂා කරනවා...", reply_markup=markup)
+        path, name = await fetch_and_save(job.url, folder, status, markup)
 
         # ---- 3. Telegram Upload + progress ----
         size = os.path.getsize(path)
@@ -164,6 +205,7 @@ async def process(client: Client, message: Message, url: str, task_id: str):
         # Pyrogram අවශ්‍ය කරන්නේ සැබෑ `async def` function එකක් (callable object එකක් නෙවෙයි)
         async def upload_cb(current, total):
             await up(current, total)
+
         await client.send_document(
             chat_id=message.chat.id,
             document=path,
@@ -185,7 +227,26 @@ async def process(client: Client, message: Message, url: str, task_id: str):
         await status.edit_text(f"❌ Error: {type(e).__name__}: {e}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)   # storage නිදහස් කරනවා
-        tasks.pop(task_id, None)
+
+
+async def worker():
+    while True:
+        job = await queue.get()
+        try:
+            if job.cancelled:
+                continue
+            if job in waiting:
+                waiting.remove(job)
+            running[job.id] = job
+            asyncio.create_task(refresh_positions())
+            job.task = asyncio.create_task(process(job))
+            await job.task
+        except Exception:
+            log.exception("worker error")
+        finally:
+            running.pop(job.id, None)
+            jobs.pop(job.id, None)
+            queue.task_done()
 
 
 @app.on_message(filters.command("start") & filters.private)
@@ -200,20 +261,50 @@ async def on_url(client: Client, m: Message):
     match = URL_RE.search(m.text)
     if not match:
         return await m.reply_text("⚠️ වලංගු http/https URL එකක් එවන්න.")
-    task_id = uuid.uuid4().hex[:10]
-    tasks[task_id] = asyncio.create_task(process(client, m, match.group(0), task_id))
+
+    uid = m.from_user.id if m.from_user else m.chat.id
+    if MAX_PER_USER and sum(1 for j in jobs.values() if j.user_id == uid) >= MAX_PER_USER:
+        return await m.reply_text(
+            f"⚠️ ඔබට එකවර files {MAX_PER_USER}ක් පමණක් queue කළ හැක. එකක් අවසන් වුණාම නැවත එවන්න.")
+
+    job = Job(client, m, match.group(0), None)
+    job.markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{job.id}")]])
+    jobs[job.id] = job
+
+    starts_now = not waiting and len(running) < MAX_CONCURRENT
+    if not starts_now:
+        waiting.append(job)
+        job.last_text = queue_text(job)
+        job.status = await m.reply_text(job.last_text, reply_markup=job.markup, quote=True)
+    else:
+        job.status = await m.reply_text("🔍 Link එක පරීක්ෂා කරනවා...",
+                                        reply_markup=job.markup, quote=True)
+    await queue.put(job)
 
 
 @app.on_callback_query(filters.regex(r"^cancel:"))
 async def on_cancel(_, q: CallbackQuery):
-    t = tasks.get(q.data.split(":", 1)[1])
-    if t:
-        t.cancel()
-        await q.answer("Cancelling...")
-    else:
-        await q.answer("Task එක දැනටමත් අවසන්.", show_alert=True)
+    job = jobs.get(q.data.split(":", 1)[1])
+    if not job:
+        return await q.answer("Task එක දැනටමත් අවසන්.", show_alert=True)
+    if job in waiting:                       # තාම පෙළේ ඉන්නවා නම්
+        job.cancelled = True
+        waiting.remove(job)
+        jobs.pop(job.id, None)
+        await job.status.edit_text("🚫 Queue එකෙන් ඉවත් කළා.")
+        asyncio.create_task(refresh_positions())
+    elif job.task:                           # දැන් process වෙනවා නම්
+        job.task.cancel()
+    await q.answer("Cancelled")
+
+
+async def main():
+    for _ in range(MAX_CONCURRENT):
+        asyncio.create_task(worker())
+    log.info("Bot started. Workers: %d", MAX_CONCURRENT)
+    await idle()
 
 
 if __name__ == "__main__":
-    log.info("Bot starting...")
-    app.run()
+    app.run(main())
