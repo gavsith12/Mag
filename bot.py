@@ -160,13 +160,17 @@ async def process(client: Client, message: Message, url: str, task_id: str):
             f"✅ Download සම්පූර්ණයි\n📄 {name}\n📦 {human(size)}\n\n"
             f"⬆️ Telegram වෙත upload ආරම්භ වෙනවා...", reply_markup=markup)
         up = Progress(status, f"⬆️ Uploading\n📄 {name}", markup)
+
+        # Pyrogram අවශ්‍ය කරන්නේ සැබෑ `async def` function එකක් (callable object එකක් නෙවෙයි)
+        async def upload_cb(current, total):
+            await up(current, total)
         await client.send_document(
             chat_id=message.chat.id,
             document=path,
             file_name=name,
             caption=f"📄 {name}\n📦 {human(size)}",
             force_document=True,
-            progress=up,
+            progress=upload_cb,
         )
         # ---- 4. අවසන් ----
         await status.edit_text(f"✅ Upload සම්පූර්ණයි!\n📄 {name}")
