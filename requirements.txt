@@ -1,1 +1,3 @@
-# no third-party packages needed
+pyrofork==2.3.45
+tgcrypto==1.2.5
+aiohttp==3.9.5
