@@ -300,10 +300,13 @@ async def on_cancel(_, q: CallbackQuery):
 
 
 async def main():
+    await app.start()          # Telegram එකට connect වෙනවා (මේක නැතුව bot එක වැඩ කරන්නේ නැහැ)
+    me = await app.get_me()
     for _ in range(MAX_CONCURRENT):
         asyncio.create_task(worker())
-    log.info("Bot started. Workers: %d", MAX_CONCURRENT)
+    log.info("Bot started as @%s. Workers: %d", me.username, MAX_CONCURRENT)
     await idle()
+    await app.stop()
 
 
 if __name__ == "__main__":
