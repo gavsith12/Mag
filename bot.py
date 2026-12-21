@@ -77,8 +77,9 @@ def esc(v):
     return html.escape(str(v or ""), quote=False)
 
 
-def movie_url(mid):
-    return f"{SITE}/movie/{quote(mid, safe='')}-sinhala-subtitles"
+def movie_url(mid, kind="movie"):
+    path = "tv" if kind == "tv" else "movie"
+    return f"{SITE}/{path}/{quote(mid, safe='')}-sinhala-subtitles"
 
 
 def caption(mid, m):
@@ -99,7 +100,8 @@ def caption(mid, m):
         desc = desc if len(desc) <= 350 else desc[:347] + "…"
         L += ["", f"📖 {esc(desc)}"]
     kind = "📺 TV Series" if m.get("type") == "tv" else "🎞 Movie"
-    L += ["", f'{kind} • <a href="{movie_url(mid)}">moviemanialk.com</a>']
+    link = movie_url(mid, m.get("type"))
+    L += ["", f'{kind} • <a href="{link}">moviemanialk.com</a>']
     return "\n".join(L)[:1020]
 
 
@@ -118,7 +120,7 @@ def post_movie(mid, m):
     base = {
         "chat_id": CHAT_ID,
         "parse_mode": "HTML",
-        "reply_markup": {"inline_keyboard": [[{"text": "⬇️ Download / Watch", "url": movie_url(mid)}]]},
+        "reply_markup": {"inline_keyboard": [[{"text": "⬇️ Download / Watch", "url": movie_url(mid, m.get("type"))}]]},
     }
     poster = m.get("poster") or ""
     if poster.startswith("http"):
